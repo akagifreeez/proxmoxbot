@@ -34,6 +34,7 @@ def save_monitor_list(ids: list[int]):
 class Monitoring(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
+        self.alert_states = {}  # Tracks alert states: {vmid: {'cpu': bool, 'mem': bool}}
         self.monitor_vms.start()
 
     def cog_unload(self):
@@ -50,11 +51,16 @@ class Monitoring(commands.Cog):
         an alert message is sent to the configured alert channel.
         永続化された監視リストに記載されたVMが「停止(stopped)」状態である場合、
         設定された通知チャンネルにアラートメッセージを送信します。
+
+        Also checks for high CPU and Memory usage based on configured thresholds.
+        設定された閾値に基づいて、高いCPU使用率およびメモリ使用率もチェックします。
         """
         channel = self.bot.get_channel(config.ALERT_CHANNEL_ID)
         if not channel: return
 
         monitored_ids = load_monitor_list()
+        cpu_threshold = getattr(config, 'CPU_THRESHOLD', 90)
+        ram_threshold = getattr(config, 'RAM_THRESHOLD', 90)
 
         for vmid in monitored_ids:
             try:
@@ -65,9 +71,49 @@ class Monitoring(commands.Cog):
                 # Async wrapper usage
                 resource = getattr(proxmox_wrapper.client.nodes(node), vm_type)(vmid)
                 status_data = await proxmox_wrapper.run_blocking(resource.status.current.get)
+                vm_name = status_data.get("name", "Unknown")
+
+                # Initialize alert state for this VM if not exists
+                if vmid not in self.alert_states:
+                    self.alert_states[vmid] = {'cpu': False, 'mem': False}
 
                 if status_data.get('status') == 'stopped':
-                    await channel.send(f'🚨 **緊急**: VMID {vmid} ({status_data.get("name")}) が停止しています！')
+                    # Only alert if not already alerted for stopped (optional logic, but sticking to simple existing behavior + metrics reset)
+                    # Note: Original code alerted every loop if stopped. Keeping that behavior for 'stopped' as it's critical.
+                    # Reset metrics alerts if stopped
+                    self.alert_states[vmid] = {'cpu': False, 'mem': False}
+                    await channel.send(f'🚨 **緊急**: VMID {vmid} ({vm_name}) が停止しています！')
+                    continue
+
+                # --- Metrics Monitoring ---
+
+                # CPU Usage (Proxmox returns 0.0-1.0 usually, but sometimes weighted. Assuming 0-1 float for % calculation)
+                # status_data['cpu'] is typically a float.
+                cpu_usage = status_data.get('cpu', 0) * 100
+
+                if cpu_usage > cpu_threshold:
+                    if not self.alert_states[vmid]['cpu']:
+                        await channel.send(f'⚠️ **Warning**: VMID {vmid} ({vm_name}) CPU使用率が高騰しています: {cpu_usage:.1f}% (閾値: {cpu_threshold}%)')
+                        self.alert_states[vmid]['cpu'] = True
+                else:
+                    if self.alert_states[vmid]['cpu']:
+                        await channel.send(f'✅ **Info**: VMID {vmid} ({vm_name}) CPU使用率が正常に戻りました: {cpu_usage:.1f}%')
+                        self.alert_states[vmid]['cpu'] = False
+
+                # Memory Usage
+                mem_curr = status_data.get('mem', 0)
+                mem_max = status_data.get('maxmem', 1)  # Avoid division by zero
+                mem_usage = (mem_curr / mem_max) * 100
+
+                if mem_usage > ram_threshold:
+                    if not self.alert_states[vmid]['mem']:
+                        await channel.send(f'⚠️ **Warning**: VMID {vmid} ({vm_name}) メモリ使用率が高騰しています: {mem_usage:.1f}% (閾値: {ram_threshold}%)')
+                        self.alert_states[vmid]['mem'] = True
+                else:
+                    if self.alert_states[vmid]['mem']:
+                         await channel.send(f'✅ **Info**: VMID {vmid} ({vm_name}) メモリ使用率が正常に戻りました: {mem_usage:.1f}%')
+                         self.alert_states[vmid]['mem'] = False
+
             except Exception as e:
                 print(f"Monitor Error {vmid}: {e}")
 

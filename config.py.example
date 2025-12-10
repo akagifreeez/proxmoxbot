@@ -13,3 +13,6 @@ PROXMOX_TOKEN_NAME = 'bot'
 PROXMOX_TOKEN_VALUE = 'xxxxx-xxxxx-xxxxx'
 NODE_NAME = 'pve'
 
+# --- 監視設定 (Thresholds) ---
+CPU_THRESHOLD = 90  # CPU使用率警告閾値 (%)
+RAM_THRESHOLD = 90  # メモリ使用率警告閾値 (%)
